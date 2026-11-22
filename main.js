@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         视频提取器
 // @namespace   https://github.com/example/video-extractor
-// @version      1.1.1
-// @description  提取页面中的视频到独立播放器中播放，支持直链/HLS/DASH 与 blob 直播流浮层（网页全屏、拖拽、缩放、自定义控制栏、快捷键），支持 open Shadow DOM
+// @version      1.3.0
+// @description  提取页面中的视频到独立播放器中播放，支持直链/HLS/DASH 与 blob 直播流浮层（自制控制栏、暂停键两侧的快退/快进下拉菜单、网页全屏、拖拽、缩放、快捷键），支持 open Shadow DOM
 // @author       Reasonix
 // @match        *://*/*
 // @grant        GM_registerMenuCommand
@@ -120,6 +120,20 @@
 
 .ve-toast { position: fixed; right: 24px; bottom: 24px; z-index: 2147483647; max-width: 360px; padding: 10px 16px; border-radius: 8px; background: rgba(0,0,0,0.85); color: #fff; font-size: 13px; line-height: 1.5; box-shadow: 0 4px 16px rgba(0,0,0,0.4); opacity: 0; transform: translateY(10px); transition: opacity 0.25s, transform 0.25s; pointer-events: none; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
 .ve-toast.show { opacity: 1; transform: translateY(0); }
+
+/* ===== 控制栏内的快退 / 快进（暂停键左右） ===== */
+.ve-custom-controls .ve-seek-wrap { position: relative; flex: none; margin-right: 2px; }
+.ve-custom-controls .ve-seek-forward { margin-right: 10px; }
+.ve-custom-controls .ve-seek-btn { width: 32px; height: 32px; margin: 0; padding: 0; border: none; border-radius: 4px; background: none; color: #fff; cursor: pointer; display: flex; align-items: center; justify-content: center; flex: none; }
+.ve-custom-controls .ve-seek-btn:hover { background: rgba(255,255,255,0.18); }
+.ve-custom-controls .ve-seek-btn svg { width: 18px; height: 18px; display: block; }
+.ve-custom-controls .ve-play-btn { margin-right: 2px; }
+.ve-seek-menu { position: absolute; bottom: calc(100% + 8px); left: 50%; transform: translateX(-50%); display: none; flex-direction: column; min-width: 70px; padding: 4px; border-radius: 8px; background: rgba(0,0,0,0.88); border: 1px solid rgba(255,255,255,0.18); box-shadow: 0 6px 18px rgba(0,0,0,0.5); z-index: 2147483647; }
+.ve-seek-wrap.open .ve-seek-menu { display: flex; }
+.ve-seek-menu button { background: none; border: none; color: #fff; font-size: 13px; font-family: inherit; padding: 7px 10px; margin: 0; border-radius: 5px; cursor: pointer; white-space: nowrap; text-align: center; line-height: 1.2; }
+.ve-seek-menu button:hover { background: rgba(255,255,255,0.22); }
+.ve-seek-tip { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 10px 18px; border-radius: 8px; background: rgba(0,0,0,0.7); color: #fff; font-size: 15px; line-height: 1.4; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; opacity: 0; transition: opacity 0.2s; pointer-events: none; z-index: 1003; }
+.ve-seek-tip.show { opacity: 1; }
 `;
     try {
         GM_addStyle(CSS);
@@ -213,6 +227,133 @@
         const div = document.createElement('div');
         div.innerHTML = ICON_SVG;
         return div.firstElementChild;
+    }
+
+    // 快退 / 快进图标（多处复用：浮层播放器 + 新标签页播放器）
+    const SEEK_ICON_REWIND = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="11,4 2,12 11,20"/><polygon points="22,4 13,12 22,20"/></svg>';
+    const SEEK_ICON_FORWARD = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="13,4 22,12 13,20"/><polygon points="2,4 11,12 2,20"/></svg>';
+
+    // ========== 快退 / 快进下拉菜单（插入控制栏，分列暂停键两侧） ==========
+    const SEEK_STEPS = [5, 30, 60];
+
+    /**
+     * 创建一对「快退 / 快进」按钮（含秒数下拉菜单），由调用方插入控制栏，
+     * 分别放在暂停键的左右两侧。
+     * @param {(delta:number, seconds:number)=>void} onSeek 回调，delta 为负表示快退
+     * @returns {{rewindEl:HTMLElement, forwardEl:HTMLElement, closeAll:Function, onOutsidePointerDown:Function, destroy:Function}}
+     */
+    function createSeekButtons(onSeek) {
+        const groups = [];
+
+        function closeAll() {
+            groups.forEach((g) => g.close());
+        }
+        function onOutsidePointerDown(e) {
+            const target = e && e.target;
+            if (target && groups.some((g) => g.el.contains(target))) return;
+            closeAll();
+        }
+
+        function build(dir) {
+            const wrap = document.createElement('div');
+            wrap.className = 've-seek-wrap ' + (dir < 0 ? 've-seek-rewind' : 've-seek-forward');
+
+            const btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 've-seek-btn';
+            btn.innerHTML = dir < 0 ? SEEK_ICON_REWIND : SEEK_ICON_FORWARD;
+            btn.title = (dir < 0 ? '快退' : '快进') + '：点击或悬停选择秒数';
+            btn.setAttribute('aria-haspopup', 'true');
+            btn.setAttribute('aria-expanded', 'false');
+
+            const menu = document.createElement('div');
+            menu.className = 've-seek-menu';
+            menu.setAttribute('role', 'menu');
+
+            let closeTimer = 0;
+            let pinned = false;
+
+            function setOpen(open) {
+                wrap.classList.toggle('open', open);
+                btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+            }
+            function open() {
+                clearTimeout(closeTimer);
+                closeTimer = 0;
+                // 展开时顺手收起另一个按钮的菜单，避免两个菜单同时展开
+                groups.forEach((g) => { if (g.close !== close) g.close(); });
+                setOpen(true);
+            }
+            function close() {
+                clearTimeout(closeTimer);
+                closeTimer = 0;
+                pinned = false;
+                setOpen(false);
+            }
+            // 指针从按钮移到菜单之间会经过几像素的空隙，留一点宽限时间；
+            // 指针真正移开后就收起（点击秒数不会主动关闭菜单）
+            function scheduleClose(delay) {
+                clearTimeout(closeTimer);
+                closeTimer = setTimeout(() => {
+                    closeTimer = 0;
+                    pinned = false;
+                    setOpen(false);
+                }, delay == null ? 220 : delay);
+            }
+
+            SEEK_STEPS.forEach((sec) => {
+                const item = document.createElement('button');
+                item.type = 'button';
+                item.setAttribute('role', 'menuitem');
+                item.dataset.sec = String(sec);
+                item.textContent = sec + ' 秒';
+                item.addEventListener('click', (e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    // 点击秒数后保持展开，方便连续调整；指针移开或点击别处才收起
+                    pinned = true;
+                    try {
+                        onSeek(dir * sec, sec);
+                    } catch (err) {
+                        console.error('快进/快退失败：', err);
+                    }
+                });
+                menu.appendChild(item);
+            });
+
+            wrap.addEventListener('mouseenter', open);
+            wrap.addEventListener('mouseleave', () => scheduleClose(220));
+            btn.addEventListener('click', (e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                // 悬停已经展开时，点击视为「固定」；再点一次收起
+                if (pinned && wrap.classList.contains('open')) close();
+                else {
+                    pinned = true;
+                    open();
+                }
+            });
+
+            wrap.appendChild(btn);
+            wrap.appendChild(menu);
+            groups.push({ el: wrap, close: close });
+            return wrap;
+        }
+
+        const rewindEl = build(-1);
+        const forwardEl = build(1);
+
+        return {
+            rewindEl: rewindEl,
+            forwardEl: forwardEl,
+            closeAll: closeAll,
+            onOutsidePointerDown: onOutsidePointerDown,
+            destroy: function () {
+                closeAll();
+                rewindEl.remove();
+                forwardEl.remove();
+            }
+        };
     }
 
     // ========== 按钮管理（独立固定定位） ==========
@@ -480,6 +621,9 @@
             scale = 1; translateX = 0; translateY = 0;
         }
 
+        // 原生控件关闭：普通模式与网页全屏统一使用自制控制栏（快退 | 暂停 | 快进 …）
+        actualVideo.controls = false;
+
         function togglePlay() {
             if (actualVideo.paused) {
                 const p = actualVideo.play();
@@ -543,12 +687,30 @@
             updateWebFullscreenBtn();
         }
 
-        // 自定义控制栏
+        // ===== 快进 / 快退（悬停或点击展开 5/30/60 秒） =====
+        const seekTip = document.createElement('div');
+        seekTip.className = 've-seek-tip';
+        let seekTipTimer = 0;
+        function showSeekTip(text) {
+            seekTip.textContent = text;
+            seekTip.classList.add('show');
+            clearTimeout(seekTipTimer);
+            seekTipTimer = setTimeout(() => seekTip.classList.remove('show'), 900);
+        }
+
+        const seekButtons = createSeekButtons((delta, sec) => {
+            seekBy(delta);
+            const after = actualVideo.currentTime;
+            showSeekTip((delta < 0 ? '快退 ' : '快进 ') + sec + ' 秒' +
+                (isFinite(after) ? ' · ' + formatTime(after) : ''));
+        });
+
+        // 自定义控制栏（普通模式与网页全屏都使用它，原生控件关闭）
         const customControls = document.createElement('div');
-        customControls.className = 've-custom-controls';
-        customControls.style.display = 'none';
+        customControls.className = 've-custom-controls active';
 
         const playPauseBtn = document.createElement('button');
+        playPauseBtn.className = 've-play-btn';
         playPauseBtn.innerHTML = actualVideo.paused ? '▶' : '⏸';
         playPauseBtn.title = '播放/暂停';
         playPauseBtn.addEventListener('click', togglePlay);
@@ -600,7 +762,10 @@
 
         volumeContainer.appendChild(volumeIcon);
         volumeContainer.appendChild(volumeSlider);
+        // 顺序：快退 | 暂停 | 快进 | 进度 | 音量
+        customControls.appendChild(seekButtons.rewindEl);
         customControls.appendChild(playPauseBtn);
+        customControls.appendChild(seekButtons.forwardEl);
         customControls.appendChild(progressContainer);
         customControls.appendChild(volumeContainer);
 
@@ -698,7 +863,10 @@
                 e.preventDefault();
                 e.stopPropagation();
                 suppressClick = false;
+                return;
             }
+            // 原生控件已关闭，点击画面切换播放/暂停
+            if (!closed) togglePlay();
         }, { capture: true });
 
         videoHolder.addEventListener('wheel', (e) => {
@@ -826,10 +994,11 @@
                 actualVideo.style.width = originStyle.width;
                 actualVideo.style.height = originStyle.height;
                 actualVideo.style.objectFit = originStyle.objectFit;
-                actualVideo.controls = originalState.controls;
+                // 回到浮层普通模式：原生控件继续保持关闭，控制栏常显
+                actualVideo.controls = false;
                 clearControlsTimer();
-                customControls.style.display = 'none';
-                customControls.classList.remove('active');
+                customControls.style.display = 'flex';
+                customControls.classList.add('active');
                 clearTransform();
                 videoHolder.style.cursor = '';
                 isDragging = false;
@@ -863,6 +1032,8 @@
             closed = true;
             if (webFullscreenActive) exitWebFullscreen();
             clearControlsTimer();
+            clearTimeout(seekTipTimer);
+            seekButtons.destroy();
             unbindDocumentAll();
             restoreVideo();
             overlay.remove();
@@ -872,6 +1043,7 @@
         playerContainer.appendChild(closeBtn);
         playerContainer.appendChild(fullscreenBtn);
         playerContainer.appendChild(webFullscreenBtn);
+        playerContainer.appendChild(seekTip);
         playerContainer.appendChild(customControls);
         overlay.appendChild(playerContainer);
         document.body.appendChild(overlay);
@@ -879,6 +1051,7 @@
         scheduleUpdate();
 
         bindDocument('keydown', onKeyDown, { capture: true });
+        bindDocument('pointerdown', seekButtons.onOutsidePointerDown, { capture: true });
         bindDocument('mousemove', onDocumentMouseMove);
         bindDocument('mouseup', onDocumentMouseUp);
 
@@ -919,19 +1092,111 @@
             '<title>', title, ' — 视频提取器</title>',
             '<style>',
             'html,body{margin:0;height:100%;background:#000;overflow:hidden}',
-            '#wrap{display:flex;align-items:center;justify-content:center;height:100%}',
-            'video{max-width:100%;max-height:100%;outline:none}',
-            '#tip{position:fixed;left:50%;bottom:24px;transform:translateX(-50%);color:rgba(255,255,255,.6);font:13px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;text-align:center;display:none}',
+            '#wrap{display:flex;align-items:center;justify-content:center;height:calc(100% - 56px)}',
+            'video{max-width:100%;max-height:100%;outline:none;background:#000}',
+            '#tip{position:fixed;left:50%;bottom:70px;transform:translateX(-50%);color:rgba(255,255,255,.65);font:13px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;text-align:center;display:none}',
+            /* 底部控制栏：快退 | 暂停 | 快进 | 时间/进度 | 音量 | 全屏 */
+            '#controls{position:fixed;left:0;right:0;bottom:0;height:56px;box-sizing:border-box;display:flex;align-items:center;padding:0 14px;background:linear-gradient(to top,rgba(0,0,0,.92),rgba(0,0,0,.45));z-index:2147483647;font:13px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;user-select:none}',
+            '#controls .ve-time{flex:none;margin:0 6px;font-variant-numeric:tabular-nums;white-space:nowrap}',
+            '#playBtn{flex:none;width:34px;height:34px;margin:0 2px;padding:0;border:none;border-radius:4px;background:none;color:#fff;font-size:16px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}',
+            '#playBtn:hover{background:rgba(255,255,255,.18)}',
+            '.ve-seek-wrap{position:relative;flex:none;margin-right:2px}',
+            '.ve-seek-wrap.ve-seek-forward{margin-right:10px}',
+            '.ve-seek-btn{width:32px;height:32px;margin:0;padding:0;border:none;border-radius:4px;background:none;color:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;flex:none}',
+            '.ve-seek-btn:hover{background:rgba(255,255,255,.18)}',
+            '.ve-seek-btn svg{width:18px;height:18px;display:block}',
+            '.ve-seek-menu{position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);display:none;flex-direction:column;min-width:70px;padding:4px;border-radius:8px;background:rgba(0,0,0,.9);border:1px solid rgba(255,255,255,.18);box-shadow:0 6px 18px rgba(0,0,0,.5)}',
+            '.ve-seek-wrap.open .ve-seek-menu{display:flex}',
+            '.ve-seek-menu button{background:none;border:none;color:#fff;font:13px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;padding:7px 10px;border-radius:5px;cursor:pointer;white-space:nowrap;text-align:center}',
+            '.ve-seek-menu button:hover{background:rgba(255,255,255,.22)}',
+            '#progress{flex:1;min-width:0;margin:0 6px}',
+            '#volume{flex:none;width:80px;margin:0 6px}',
+            '#volIcon{flex:none;width:22px;text-align:center;cursor:pointer;font-size:15px}',
+            '#fsBtn{flex:none;width:32px;height:32px;margin-left:6px;padding:0;border:none;border-radius:4px;background:none;color:#fff;font-size:17px;cursor:pointer}',
+            '#fsBtn:hover{background:rgba(255,255,255,.18)}',
+            '#controls input[type="range"]{-webkit-appearance:none;appearance:none;background:rgba(255,255,255,.3);height:4px;border-radius:2px;outline:none;cursor:pointer}',
+            '#controls input[type="range"]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:12px;height:12px;border-radius:50%;background:#fff;cursor:pointer}',
+            '#seekTip{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);padding:10px 18px;border-radius:8px;background:rgba(0,0,0,.7);color:#fff;font:15px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;opacity:0;transition:opacity .2s;pointer-events:none;z-index:2147483647}',
+            '#seekTip.show{opacity:1}',
             '</style></head><body>',
-            '<div id="wrap"><video id="player" data-src="', src, '" data-type="', type, '" controls autoplay playsinline></video></div>',
+            '<div id="wrap"><video id="player" data-src="', src, '" data-type="', type, '" autoplay playsinline></video></div>',
             '<div id="tip"></div>',
+            '<div id="controls">',
+            '  <div class="ve-seek-wrap ve-seek-rewind">',
+            '    <button type="button" class="ve-seek-btn" title="快退：点击或悬停选择秒数" aria-haspopup="true" aria-expanded="false">', SEEK_ICON_REWIND, '</button>',
+            '    <div class="ve-seek-menu" role="menu">',
+            '      <button type="button" role="menuitem" data-sec="5">5 秒</button>',
+            '      <button type="button" role="menuitem" data-sec="30">30 秒</button>',
+            '      <button type="button" role="menuitem" data-sec="60">60 秒</button>',
+            '    </div>',
+            '  </div>',
+            '  <button type="button" id="playBtn" title="播放/暂停">▶</button>',
+            '  <div class="ve-seek-wrap ve-seek-forward">',
+            '    <button type="button" class="ve-seek-btn" title="快进：点击或悬停选择秒数" aria-haspopup="true" aria-expanded="false">', SEEK_ICON_FORWARD, '</button>',
+            '    <div class="ve-seek-menu" role="menu">',
+            '      <button type="button" role="menuitem" data-sec="5">5 秒</button>',
+            '      <button type="button" role="menuitem" data-sec="30">30 秒</button>',
+            '      <button type="button" role="menuitem" data-sec="60">60 秒</button>',
+            '    </div>',
+            '  </div>',
+            '  <span class="ve-time" id="curTime">0:00</span>',
+            '  <input type="range" id="progress" min="0" max="1000" step="1" value="0">',
+            '  <span class="ve-time" id="durTime">0:00</span>',
+            '  <span id="volIcon" title="静音/取消静音">🔊</span>',
+            '  <input type="range" id="volume" min="0" max="100" step="1" value="100">',
+            '  <button type="button" id="fsBtn" title="全屏">⛶</button>',
+            '</div>',
+            '<div id="seekTip"></div>',
             '<script src="', HLS_CDN, '"><\/script>',
             '<script src="', DASH_CDN, '"><\/script>',
             '<script>',
             '(function(){',
             'var v=document.getElementById("player");',
             'var tip=document.getElementById("tip");',
+            'var seekTip=document.getElementById("seekTip");',
             'function show(m){tip.textContent=m;tip.style.display="block";}',
+            /* 快进 / 快退 */
+            'var seekTipTimer=0;',
+            'function fmt(s){if(!isFinite(s)||s<0){return "0:00";}var h=Math.floor(s/3600),m=Math.floor(s%3600/60),x=Math.floor(s%60);return h>0?h+":"+(m<10?"0":"")+m+":"+(x<10?"0":"")+x:m+":"+(x<10?"0":"")+x;}',
+            'function showSeekTip(m){if(!seekTip){return;}seekTip.textContent=m;seekTip.className="show";clearTimeout(seekTipTimer);seekTipTimer=setTimeout(function(){seekTip.className="";},900);}',
+            'function seekBy(delta){var d=v.duration,t=v.currentTime+delta;if(isFinite(d)&&d>0){t=Math.min(d,t);}t=Math.max(0,t);var ok=true;try{v.currentTime=t;}catch(err){ok=false;}showSeekTip((delta<0?"快退 ":"快进 ")+Math.abs(delta)+" 秒"+(isFinite(t)&&ok?" · "+fmt(t):""));}',
+            'var bar=document.getElementById("controls");',
+            'if(bar){',
+            '  var wraps=bar.querySelectorAll(".ve-seek-wrap"),closeFns=[];',
+            '  function closeAll(except){for(var i=0;i<closeFns.length;i++){if(closeFns[i]!==except){closeFns[i]();}}}',
+            '  Array.prototype.forEach.call(wraps,function(w,idx){',
+            '    var dir=idx===0?-1:1,btn=w.querySelector(".ve-seek-btn"),timer=0,pinned=false;',
+            '    function open(){clearTimeout(timer);timer=0;closeAll(close);w.classList.add("open");btn.setAttribute("aria-expanded","true");}',
+            '    function close(){clearTimeout(timer);timer=0;pinned=false;w.classList.remove("open");btn.setAttribute("aria-expanded","false");}',
+            '    function schedule(){clearTimeout(timer);timer=setTimeout(function(){timer=0;pinned=false;w.classList.remove("open");btn.setAttribute("aria-expanded","false");},220);}',
+            '    closeFns.push(close);',
+            '    w.addEventListener("mouseenter",open);',
+            '    w.addEventListener("mouseleave",schedule);',
+            '    btn.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();if(pinned&&w.classList.contains("open")){close();}else{pinned=true;open();}});',
+            '    Array.prototype.forEach.call(w.querySelectorAll(".ve-seek-menu button"),function(it){it.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();pinned=true;var sec=parseInt(it.getAttribute("data-sec"),10);if(!isFinite(sec)){return;}seekBy(dir*sec);});});',
+            '  });',
+            '  document.addEventListener("pointerdown",function(e){if(bar.contains(e.target)){return;}closeAll();},true);',
+            '}',
+            /* 播放/暂停、进度、音量、全屏 */
+            'var playBtn=document.getElementById("playBtn"),curTimeEl=document.getElementById("curTime"),durTimeEl=document.getElementById("durTime"),progressEl=document.getElementById("progress"),volIcon=document.getElementById("volIcon"),volumeEl=document.getElementById("volume"),fsBtn=document.getElementById("fsBtn");',
+            'function togglePlay(){if(v.paused){var pr=v.play();if(pr&&pr.catch){pr.catch(function(){});}}else{v.pause();}}',
+            'playBtn.addEventListener("click",function(e){e.preventDefault();togglePlay();});',
+            'v.addEventListener("play",function(){playBtn.textContent="⏸";},false);',
+            'v.addEventListener("pause",function(){playBtn.textContent="▶";},false);',
+            'function syncProgress(){curTimeEl.textContent=fmt(v.currentTime);durTimeEl.textContent=(isFinite(v.duration)&&v.duration>0)?fmt(v.duration):"--:--";if(isFinite(v.duration)&&v.duration>0){progressEl.value=(v.currentTime/v.duration)*1000;progressEl.disabled=false;}else{progressEl.disabled=true;}}',
+            'v.addEventListener("timeupdate",syncProgress,false);',
+            'v.addEventListener("loadedmetadata",syncProgress,false);',
+            'v.addEventListener("durationchange",syncProgress,false);',
+            'progressEl.addEventListener("input",function(){if(isFinite(v.duration)&&v.duration>0){try{v.currentTime=(progressEl.value/1000)*v.duration;}catch(err){}}});',
+            'function syncVolume(){volumeEl.value=v.muted?0:v.volume*100;volIcon.textContent=(v.muted||v.volume===0)?"🔇":(v.volume<0.5?"🔉":"🔊");}',
+            'volumeEl.addEventListener("input",function(){v.muted=false;v.volume=volumeEl.value/100;syncVolume();});',
+            'volIcon.addEventListener("click",function(){v.muted=!v.muted;syncVolume();});',
+            'v.addEventListener("volumechange",syncVolume,false);',
+            'fsBtn.addEventListener("click",function(){try{if(!document.fullscreenElement){var fr=document.documentElement.requestFullscreen();if(fr&&fr.catch){fr.catch(function(){});}}else{document.exitFullscreen();}}catch(err){}});',
+            'v.addEventListener("click",function(){togglePlay();},false);',
+            'document.addEventListener("keydown",function(e){var tag=e.target&&e.target.tagName;if(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT"){return;}var k=e.key;if(k===" "||k==="Spacebar"||k==="Space"){e.preventDefault();togglePlay();}else if(k==="ArrowLeft"){e.preventDefault();seekBy(-5);}else if(k==="ArrowRight"){e.preventDefault();seekBy(5);}else if(k==="ArrowUp"){e.preventDefault();v.muted=false;v.volume=Math.min(1,v.volume+0.05);syncVolume();}else if(k==="ArrowDown"){e.preventDefault();v.muted=false;v.volume=Math.max(0,v.volume-0.05);syncVolume();}else if(k==="f"||k==="F"){fsBtn.click();}else if(k==="m"||k==="M"){v.muted=!v.muted;syncVolume();}},false);',
+            'playBtn.textContent=v.paused?"▶":"⏸";',
+            'syncVolume();syncProgress();',
             'var u=v.getAttribute("data-src")||v.currentSrc||v.src||"";',
             'var t=(v.getAttribute("data-type")||"").toLowerCase();',
             'var isHls=t.indexOf("mpegurl")>-1||/\\.m3u8(\\?|#|$)/i.test(u);',
