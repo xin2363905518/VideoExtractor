@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         视频提取器
 // @namespace   https://github.com/example/video-extractor
-// @version      1.3.0
-// @description  提取页面中的视频到独立播放器中播放，支持直链/HLS/DASH 与 blob 直播流浮层（自制控制栏、暂停键两侧的快退/快进下拉菜单、网页全屏、拖拽、缩放、快捷键），支持 open Shadow DOM
+// @version      1.4.0
+// @description  提取页面中的视频到独立播放器中播放，支持直链/HLS/DASH 与 blob 直播流浮层（自制控制栏、暂停键两侧的快退/快进下拉菜单、音量增强 100%~300%、网页全屏、拖拽、缩放、快捷键），支持 open Shadow DOM
 // @author       Reasonix
 // @match        *://*/*
 // @grant        GM_registerMenuCommand
@@ -113,10 +113,9 @@
 .ve-time { color: #fff; font-size: 13px; margin: 0 8px; white-space: nowrap; flex: none; }
 .ve-progress-container { display: flex; align-items: center; flex: 3; min-width: 0; }
 .ve-volume-container { display: flex; align-items: center; flex: 1; min-width: 0; }
-.ve-custom-controls input[type="range"] { -webkit-appearance: none; appearance: none; background: rgba(255,255,255,0.3); height: 4px; border-radius: 2px; outline: none; cursor: pointer; }
-.ve-progress-slider, .ve-volume-slider { flex: 1; margin: 0 5px; }
-.ve-custom-controls input[type="range"]::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 14px; height: 14px; border-radius: 50%; background: #fff; cursor: pointer; }
-.ve-volume-icon { font-size: 18px; margin: 0 5px; flex: none; }
+.ve-progress-slider { -webkit-appearance: none; appearance: none; background: rgba(255,255,255,0.3); height: 4px; border-radius: 2px; outline: none; cursor: pointer; flex: 1; margin: 0 5px; }
+.ve-progress-slider::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 14px; height: 14px; border-radius: 50%; background: #fff; cursor: pointer; }
+.ve-volume-icon { font-size: 18px; margin: 0 5px; flex: none; cursor: pointer; }
 
 .ve-toast { position: fixed; right: 24px; bottom: 24px; z-index: 2147483647; max-width: 360px; padding: 10px 16px; border-radius: 8px; background: rgba(0,0,0,0.85); color: #fff; font-size: 13px; line-height: 1.5; box-shadow: 0 4px 16px rgba(0,0,0,0.4); opacity: 0; transform: translateY(10px); transition: opacity 0.25s, transform 0.25s; pointer-events: none; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; }
 .ve-toast.show { opacity: 1; transform: translateY(0); }
@@ -135,8 +134,24 @@
 .ve-seek-tip { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); padding: 10px 18px; border-radius: 8px; background: rgba(0,0,0,0.7); color: #fff; font-size: 15px; line-height: 1.4; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; opacity: 0; transition: opacity 0.2s; pointer-events: none; z-index: 1003; }
 .ve-seek-tip.show { opacity: 1; }
 `;
+
+    /* 音量控件样式：同时注入到用户脚本（浮层）和新标签页播放器页面 */
+    const VOLUME_CSS = `
+.ve-volume-wrap { position: relative; flex: 1; min-width: 0; display: flex; align-items: center; height: 100%; }
+.ve-volume-slider { -webkit-appearance: none; appearance: none; width: 100%; height: 4px; margin: 0; border-radius: 2px; outline: none; cursor: pointer; background: linear-gradient(to right, rgba(255,255,255,0.30) 0 50%, rgba(255,138,128,0.85) 50% 100%); }
+.ve-volume-wrap.no-boost .ve-volume-slider { background: rgba(255,255,255,0.30); }
+.ve-volume-slider::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 14px; height: 14px; border-radius: 50%; background: #fff; cursor: pointer; }
+.ve-volume-mark { position: absolute; top: 50%; width: 2px; height: 6px; margin-top: -3px; transform: translateX(-50%); background: #fff; pointer-events: none; z-index: 2; }
+.ve-volume-wrap.no-boost .ve-volume-mark { display: none; }
+.ve-volume-mark::after { content: attr(data-label); position: absolute; left: 50%; bottom: calc(100% + 4px); transform: translateX(-50%); padding: 2px 5px; border-radius: 4px; background: rgba(0,0,0,0.85); color: #fff; font-size: 11px; line-height: 1.4; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity 0.12s; }
+.ve-volume-mark.active::after { opacity: 1; }
+.ve-volume-wrap.ve-volume-tip-active .ve-volume-mark::after { opacity: 0; }
+.ve-volume-bubble { position: absolute; top: 50%; transform: translate(-50%, -100%); margin-top: -12px; padding: 2px 6px; border-radius: 4px; background: rgba(0,0,0,0.85); color: #fff; font-size: 11px; line-height: 1.4; white-space: nowrap; opacity: 0; pointer-events: none; transition: opacity 0.12s; z-index: 3; }
+.ve-volume-bubble.show { opacity: 1; }
+`;
+
     try {
-        GM_addStyle(CSS);
+        GM_addStyle(CSS + VOLUME_CSS);
     } catch (e) {
         console.error('添加样式失败：', e);
     }
@@ -353,6 +368,321 @@
                 rewindEl.remove();
                 forwardEl.remove();
             }
+        };
+    }
+
+    // ========== 音量控制（0–100% 普通区 + 100–300% 增强区） ==========
+    /** 每页共用的音频图缓存：video -> { ctx, source, gain, limiter, volumeBefore } */
+    const volumeAudioCache = new WeakMap();
+
+    /**
+     * 创建音量控制器。
+     *
+     * 音量条在显示上是一条，但逻辑上分两段：
+     *   - 前一半：0–100%，沿用默认的白色轨道，直接调 video.volume；
+     *   - 后一半：100–300%，浅红色轨道，用 Web Audio 的 GainNode 放大。
+     * 100% 和 200% 各有一个小方块节点，悬停显示刻度；拖动/点击时在滑块上方显示当前值。
+     *
+     * 注意：这个函数会被 toString() 序列化后嵌进「新标签页播放器」页面，
+     *      必须完全自包含，不能引用用户脚本作用域里的其它变量。
+     *
+     * @param {{video:HTMLVideoElement, container:HTMLElement, audioCache?:WeakMap, onToast?:Function}} opts
+     */
+    function createVolumeControl(opts) {
+        var video = opts.video;
+        var container = opts.container;
+        var audioCache = opts.audioCache || new WeakMap();
+        var onToast = opts.onToast || function () {};
+
+        var MAX_PCT = 300;
+        var BOOST_FROM = 100;
+        var UNITS_MAX = 200;   // 0–100 单位 → 0–100%；100–200 单位 → 100–300%
+        var THUMB_W = 14;
+
+        var pct = Math.max(0, Math.min(BOOST_FROM, Math.round((video.volume || 0) * 100)));
+        var boostable = true;
+        var destroyed = false;
+        var bubbleTimer = 0;
+        var ctx = null;
+
+        function pctToUnits(p) {
+            return p <= BOOST_FROM ? p : BOOST_FROM + (p - BOOST_FROM) / 2;
+        }
+        function unitsToPct(u) {
+            return u <= BOOST_FROM ? u : BOOST_FROM + (u - BOOST_FROM) * 2;
+        }
+        function clampPct(p) {
+            return Math.max(0, Math.min(MAX_PCT, Math.round(p)));
+        }
+
+        // ---------- DOM ----------
+        var wrap = document.createElement('div');
+        wrap.className = 've-volume-wrap';
+
+        var slider = document.createElement('input');
+        slider.type = 'range';
+        slider.className = 've-volume-slider';
+        slider.min = '0';
+        slider.max = String(UNITS_MAX);
+        slider.step = '0.5';
+        slider.value = String(pctToUnits(pct));
+        slider.setAttribute('aria-label', '音量');
+
+        var bubble = document.createElement('span');
+        bubble.className = 've-volume-bubble';
+
+        var marks = [];
+        wrap.appendChild(slider);
+        [100, 200].forEach(function (value) {
+            var mark = document.createElement('span');
+            mark.className = 've-volume-mark';
+            mark.setAttribute('data-label', value + '%');
+            mark.style.left = markLeft(value);
+            wrap.appendChild(mark);
+            marks.push({ el: mark, f: pctToUnits(value) / UNITS_MAX });
+        });
+        wrap.appendChild(bubble);
+        container.appendChild(wrap);
+
+        function markLeft(value) {
+            var f = pctToUnits(value) / UNITS_MAX;
+            // 拇指中心位置 = t/2 + f*(W-t)，换算成百分比后要补 (0.5-f)*t 的像素偏移
+            var offset = (0.5 - f) * THUMB_W;
+            return 'calc(' + (f * 100).toFixed(2) + '% + ' + offset.toFixed(2) + 'px)';
+        }
+
+        // ---------- 音频图 ----------
+        function canBoost() {
+            if (!video || video.mediaKeys) return false;   // DRM
+            var src = video.currentSrc || video.src || '';
+            if (!src) return false;
+            if (/^(blob|data|mediastream):/i.test(src)) return true;
+            try {
+                if (new URL(src, location.href).origin === location.origin) return true;
+            } catch (e) {
+                return false;
+            }
+            return !!video.crossOrigin;   // 跨域：仅当声明并成功走了 CORS
+        }
+
+        function getContext() {
+            if (ctx) return ctx;
+            var Ctx = window.AudioContext || window.webkitAudioContext;
+            if (!Ctx) return null;
+            try {
+                ctx = new Ctx();
+            } catch (e) {
+                ctx = null;
+            }
+            return ctx;
+        }
+
+        function buildChain(context) {
+            var source = context.createMediaElementSource(video);
+            var gain = context.createGain();
+            gain.gain.value = 1;
+            var limiter = context.createDynamicsCompressor();
+            limiter.threshold.value = -1;
+            limiter.knee.value = 0;
+            limiter.ratio.value = 1;        // 未增强时透明
+            limiter.attack.value = 0.001;
+            limiter.release.value = 0.25;
+            source.connect(gain);
+            gain.connect(limiter);
+            limiter.connect(context.destination);
+            var chain = { ctx: context, source: source, gain: gain, limiter: limiter };
+            audioCache.set(video, chain);
+            return chain;
+        }
+
+        /** @returns {{status:string, chain?:Object}} status: ok / pending / unsupported */
+        function ensureBoostChain() {
+            var chain = audioCache.get(video);
+            if (chain) {
+                if (chain.ctx.state !== 'running') {
+                    try { chain.ctx.resume(); } catch (e) { /* 忽略 */ }
+                    if (chain.ctx.state !== 'running') return { status: 'pending' };
+                }
+                return { status: 'ok', chain: chain };
+            }
+            var context = getContext();
+            if (!context) return { status: 'unsupported' };
+            if (context.state !== 'running') {
+                var resumePromise = null;
+                try { resumePromise = context.resume(); } catch (e) { /* 忽略 */ }
+                if (resumePromise && resumePromise.then) {
+                    resumePromise.then(function () {
+                        // 手势恢复后补一次，避免用户停在增强区却一直没生效
+                        if (!destroyed && pct > BOOST_FROM && context.state === 'running') applyPct(pct);
+                    }).catch(function () {});
+                }
+                if (context.state !== 'running') return { status: 'pending' };
+            }
+            try {
+                chain = buildChain(context);
+            } catch (e) {
+                return { status: 'unsupported' };   // 多半是元素已被站点自己的脚本接管
+            }
+            return { status: 'ok', chain: chain };
+        }
+
+        function applyPct(p) {
+            p = clampPct(p);
+            var chain = audioCache.get(video);
+            if (p <= BOOST_FROM) {
+                if (chain) {
+                    chain.gain.gain.value = 1;
+                    chain.limiter.ratio.value = 1;
+                }
+                video.volume = p / 100;
+                pct = p;
+                return 'ok';
+            }
+            if (!canBoost()) return 'unsupported';
+            var res = ensureBoostChain();
+            if (res.status === 'pending') {
+                pct = p;
+                return 'pending';
+            }
+            if (res.status !== 'ok') return 'unsupported';
+            video.volume = 1;
+            res.chain.gain.gain.value = p / 100;
+            res.chain.limiter.ratio.value = 20;
+            pct = p;
+            return 'ok';
+        }
+
+        // ---------- UI ----------
+        function syncSlider() {
+            var value = boostable ? pct : Math.min(BOOST_FROM, pct);
+            slider.max = boostable ? String(UNITS_MAX) : String(BOOST_FROM);
+            slider.value = String(pctToUnits(value));
+        }
+
+        function showBubble() {
+            bubble.textContent = Math.round(pct) + '%';
+            bubble.classList.add('show');
+            wrap.classList.add('ve-volume-tip-active');   // 同时隐藏节点气泡，避免两个数字叠在一起
+            var width = slider.clientWidth || wrap.clientWidth || 0;
+            if (width > 0) {
+                var f = boostable ? (pctToUnits(pct) / UNITS_MAX) : (pct / 100);
+                var x = THUMB_W / 2 + f * (width - THUMB_W);
+                bubble.style.left = Math.max(10, Math.min(width - 10, x)) + 'px';
+            }
+            clearTimeout(bubbleTimer);
+            bubbleTimer = setTimeout(function () {
+                bubble.classList.remove('show');
+                wrap.classList.remove('ve-volume-tip-active');
+            }, 800);
+        }
+
+        function updateBoostable() {
+            var ok = canBoost();
+            if (!ok && pct > BOOST_FROM) {
+                // 源不支持增强：增益归 1，回落到 100%
+                var chain = audioCache.get(video);
+                if (chain) {
+                    chain.gain.gain.value = 1;
+                    chain.limiter.ratio.value = 1;
+                }
+                video.volume = 1;
+                pct = BOOST_FROM;
+            }
+            boostable = ok;
+            wrap.classList.toggle('no-boost', !ok);
+            syncSlider();
+        }
+
+        function setPercent(p, showValue) {
+            p = clampPct(p);
+            var status = applyPct(p);
+            if (status === 'unsupported') {
+                pct = Math.min(BOOST_FROM, pct);
+                onToast('当前视频源不支持音量增强（可能受跨域限制）');
+                syncSlider();
+                if (showValue) showBubble();
+                return pct;
+            }
+            syncSlider();
+            if (showValue) showBubble();
+            return pct;
+        }
+
+        function getPercent() {
+            return pct;
+        }
+
+        function refresh() {
+            var chain = audioCache.get(video);
+            var current = (chain && chain.gain.gain.value > 1)
+                ? Math.round(chain.gain.gain.value * 100)
+                : Math.round((video.volume || 0) * 100);
+            pct = clampPct(current);
+            syncSlider();
+        }
+
+        function destroy() {
+            destroyed = true;
+            clearTimeout(bubbleTimer);
+            var chain = audioCache.get(video);
+            if (chain) {
+                // 不能断开/关闭 AudioContext（会永久静音），只把增益归位；
+                // 音量保留用户最后在 0–100% 区间里选的值，避免关闭后突然变响
+                chain.gain.gain.value = 1;
+                chain.limiter.ratio.value = 1;
+                video.volume = Math.min(1, Math.max(0, pct / 100));
+            }
+            video.removeEventListener('loadedmetadata', updateBoostable);
+            video.removeEventListener('emptied', updateBoostable);
+            video.removeEventListener('error', updateBoostable);
+            wrap.remove();
+        }
+
+        // ---------- 事件 ----------
+        video.addEventListener('loadedmetadata', updateBoostable);
+        video.addEventListener('emptied', updateBoostable);
+        video.addEventListener('error', updateBoostable);
+
+        slider.addEventListener('pointerdown', function () {
+            showBubble();
+        });
+        slider.addEventListener('input', function () {
+            var units = parseFloat(slider.value);
+            if (!isFinite(units)) return;
+            setPercent(unitsToPct(units), true);
+        });
+
+        // 小方块只有 2px 宽、且压在轨道上，无法直接命中：
+        // 指针靠近刻度（±5px）时点亮对应节点，拖拽时由当前值气泡接管
+        function clearMarkHover() {
+            marks.forEach(function (m) { m.el.classList.remove('active'); });
+        }
+        wrap.addEventListener('mousemove', function (e) {
+            clearMarkHover();
+            if (!boostable || wrap.classList.contains('ve-volume-tip-active')) return;
+            var rect = slider.getBoundingClientRect();
+            if (!rect.width) return;
+            if (e.clientY < rect.top - 8 || e.clientY > rect.bottom + 8) return;
+            var x = e.clientX - rect.left;
+            for (var i = 0; i < marks.length; i++) {
+                var mx = THUMB_W / 2 + marks[i].f * (rect.width - THUMB_W);
+                if (Math.abs(x - mx) <= 5) {
+                    marks[i].el.classList.add('active');
+                    return;
+                }
+            }
+        });
+        wrap.addEventListener('mouseleave', clearMarkHover);
+
+        updateBoostable();
+        syncSlider();
+
+        return {
+            setPercent: setPercent,
+            getPercent: getPercent,
+            refresh: refresh,
+            isBoostable: function () { return boostable; },
+            destroy: destroy
         };
     }
 
@@ -639,10 +969,13 @@
             target = Math.max(0, target);
             try { actualVideo.currentTime = target; } catch (e) { /* 直播流可能不支持 */ }
         }
-        function changeVolume(delta) {
+        /** @param {number} deltaPct 百分比步进，例如 +5 / -5 */
+        function changeVolume(deltaPct) {
             actualVideo.muted = false;
-            actualVideo.volume = Math.min(1, Math.max(0, actualVideo.volume + delta));
-            syncVolumeUI();
+            const max = volumeControl.isBoostable() ? 300 : 100;
+            const next = Math.max(0, Math.min(max, volumeControl.getPercent() + deltaPct));
+            volumeControl.setPercent(next);
+            updateVolumeIcon();
         }
 
         function toggleBrowserFullscreen() {
@@ -740,14 +1073,19 @@
         const volumeIcon = document.createElement('span');
         volumeIcon.className = 've-volume-icon';
         volumeIcon.textContent = '🔊';
-        const volumeSlider = document.createElement('input');
-        volumeSlider.type = 'range';
-        volumeSlider.className = 've-volume-slider';
-        volumeSlider.min = 0; volumeSlider.max = 100; volumeSlider.value = actualVideo.volume * 100;
-        volumeSlider.addEventListener('input', () => {
-            actualVideo.muted = false;
-            actualVideo.volume = volumeSlider.value / 100;
-            updateVolumeIcon();
+        volumeIcon.title = '静音/取消静音';
+        volumeIcon.addEventListener('click', () => {
+            actualVideo.muted = !actualVideo.muted;
+            syncVolumeUI();
+        });
+        volumeContainer.appendChild(volumeIcon);
+
+        // 0–100% 普通区 + 100–300% 增强区（自制音量条，替代原生 range）
+        const volumeControl = createVolumeControl({
+            video: actualVideo,
+            container: volumeContainer,
+            audioCache: volumeAudioCache,
+            onToast: showToast
         });
 
         function updateVolumeIcon() {
@@ -756,12 +1094,10 @@
             else volumeIcon.textContent = '🔊';
         }
         function syncVolumeUI() {
-            volumeSlider.value = actualVideo.volume * 100;
             updateVolumeIcon();
+            volumeControl.refresh();
         }
-
-        volumeContainer.appendChild(volumeIcon);
-        volumeContainer.appendChild(volumeSlider);
+        updateVolumeIcon();
         // 顺序：快退 | 暂停 | 快进 | 进度 | 音量
         customControls.appendChild(seekButtons.rewindEl);
         customControls.appendChild(playPauseBtn);
@@ -794,7 +1130,7 @@
         actualVideo.addEventListener('loadedmetadata', onLoadedMetadata);
         actualVideo.addEventListener('play', onPlay);
         actualVideo.addEventListener('pause', onPause);
-        actualVideo.addEventListener('volumechange', syncVolumeUI);
+        actualVideo.addEventListener('volumechange', updateVolumeIcon);
 
         // ===== 键盘快捷键 =====
         function onKeyDown(e) {
@@ -814,9 +1150,9 @@
             } else if (key === 'ArrowRight') {
                 e.preventDefault(); e.stopPropagation(); seekBy(5);
             } else if (key === 'ArrowUp') {
-                e.preventDefault(); e.stopPropagation(); changeVolume(0.05);
+                e.preventDefault(); e.stopPropagation(); changeVolume(5);
             } else if (key === 'ArrowDown') {
-                e.preventDefault(); e.stopPropagation(); changeVolume(-0.05);
+                e.preventDefault(); e.stopPropagation(); changeVolume(-5);
             } else if (key === 'm' || key === 'M') {
                 e.preventDefault(); e.stopPropagation();
                 actualVideo.muted = !actualVideo.muted;
@@ -1034,6 +1370,7 @@
             clearControlsTimer();
             clearTimeout(seekTipTimer);
             seekButtons.destroy();
+            volumeControl.destroy();
             unbindDocumentAll();
             restoreVideo();
             overlay.remove();
@@ -1085,6 +1422,8 @@
         const title = escapeAttr(document.title || '视频播放器');
         const src = escapeAttr(bestSource.url);
         const type = escapeAttr(bestSource.type || '');
+        // 音量控制器是自包含函数，直接序列化进新页面，避免维护两份实现
+        const volumeControlSource = createVolumeControl.toString();
         return [
             '<!DOCTYPE html>',
             '<html lang="zh-CN"><head><meta charset="UTF-8">',
@@ -1109,13 +1448,13 @@
             '.ve-seek-wrap.open .ve-seek-menu{display:flex}',
             '.ve-seek-menu button{background:none;border:none;color:#fff;font:13px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;padding:7px 10px;border-radius:5px;cursor:pointer;white-space:nowrap;text-align:center}',
             '.ve-seek-menu button:hover{background:rgba(255,255,255,.22)}',
-            '#progress{flex:1;min-width:0;margin:0 6px}',
-            '#volume{flex:none;width:80px;margin:0 6px}',
+            '#progress{flex:1;min-width:0;margin:0 6px;-webkit-appearance:none;appearance:none;background:rgba(255,255,255,.3);height:4px;border-radius:2px;outline:none;cursor:pointer}',
+            '#progress::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:14px;height:14px;border-radius:50%;background:#fff;cursor:pointer}',
+            '#volWrap{flex:none;width:120px;margin:0 6px;display:flex;align-items:center;height:40px}',
             '#volIcon{flex:none;width:22px;text-align:center;cursor:pointer;font-size:15px}',
             '#fsBtn{flex:none;width:32px;height:32px;margin-left:6px;padding:0;border:none;border-radius:4px;background:none;color:#fff;font-size:17px;cursor:pointer}',
             '#fsBtn:hover{background:rgba(255,255,255,.18)}',
-            '#controls input[type="range"]{-webkit-appearance:none;appearance:none;background:rgba(255,255,255,.3);height:4px;border-radius:2px;outline:none;cursor:pointer}',
-            '#controls input[type="range"]::-webkit-slider-thumb{-webkit-appearance:none;appearance:none;width:12px;height:12px;border-radius:50%;background:#fff;cursor:pointer}',
+            VOLUME_CSS,
             '#seekTip{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);padding:10px 18px;border-radius:8px;background:rgba(0,0,0,.7);color:#fff;font:15px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;opacity:0;transition:opacity .2s;pointer-events:none;z-index:2147483647}',
             '#seekTip.show{opacity:1}',
             '</style></head><body>',
@@ -1143,7 +1482,7 @@
             '  <input type="range" id="progress" min="0" max="1000" step="1" value="0">',
             '  <span class="ve-time" id="durTime">0:00</span>',
             '  <span id="volIcon" title="静音/取消静音">🔊</span>',
-            '  <input type="range" id="volume" min="0" max="100" step="1" value="100">',
+            '  <div id="volWrap"></div>',
             '  <button type="button" id="fsBtn" title="全屏">⛶</button>',
             '</div>',
             '<div id="seekTip"></div>',
@@ -1151,6 +1490,7 @@
             '<script src="', DASH_CDN, '"><\/script>',
             '<script>',
             '(function(){',
+            'var createVolumeControl=(', volumeControlSource, ');',
             'var v=document.getElementById("player");',
             'var tip=document.getElementById("tip");',
             'var seekTip=document.getElementById("seekTip");',
@@ -1178,7 +1518,7 @@
             '  document.addEventListener("pointerdown",function(e){if(bar.contains(e.target)){return;}closeAll();},true);',
             '}',
             /* 播放/暂停、进度、音量、全屏 */
-            'var playBtn=document.getElementById("playBtn"),curTimeEl=document.getElementById("curTime"),durTimeEl=document.getElementById("durTime"),progressEl=document.getElementById("progress"),volIcon=document.getElementById("volIcon"),volumeEl=document.getElementById("volume"),fsBtn=document.getElementById("fsBtn");',
+            'var playBtn=document.getElementById("playBtn"),curTimeEl=document.getElementById("curTime"),durTimeEl=document.getElementById("durTime"),progressEl=document.getElementById("progress"),volIcon=document.getElementById("volIcon"),fsBtn=document.getElementById("fsBtn");',
             'function togglePlay(){if(v.paused){var pr=v.play();if(pr&&pr.catch){pr.catch(function(){});}}else{v.pause();}}',
             'playBtn.addEventListener("click",function(e){e.preventDefault();togglePlay();});',
             'v.addEventListener("play",function(){playBtn.textContent="⏸";},false);',
@@ -1188,13 +1528,15 @@
             'v.addEventListener("loadedmetadata",syncProgress,false);',
             'v.addEventListener("durationchange",syncProgress,false);',
             'progressEl.addEventListener("input",function(){if(isFinite(v.duration)&&v.duration>0){try{v.currentTime=(progressEl.value/1000)*v.duration;}catch(err){}}});',
-            'function syncVolume(){volumeEl.value=v.muted?0:v.volume*100;volIcon.textContent=(v.muted||v.volume===0)?"🔇":(v.volume<0.5?"🔉":"🔊");}',
-            'volumeEl.addEventListener("input",function(){v.muted=false;v.volume=volumeEl.value/100;syncVolume();});',
+            'function updateVolIcon(){volIcon.textContent=(v.muted||v.volume===0)?"🔇":(v.volume<0.5?"🔉":"🔊");}',
+            'var volumeCtl=createVolumeControl({video:v,container:document.getElementById("volWrap"),onToast:function(m){showSeekTip(m);}});',
+            'function syncVolume(){updateVolIcon();volumeCtl.refresh();}',
+            'function nudgeVolume(d){var max=volumeCtl.isBoostable()?300:100;var next=Math.max(0,Math.min(max,volumeCtl.getPercent()+d));volumeCtl.setPercent(next);updateVolIcon();}',
             'volIcon.addEventListener("click",function(){v.muted=!v.muted;syncVolume();});',
-            'v.addEventListener("volumechange",syncVolume,false);',
+            'v.addEventListener("volumechange",updateVolIcon,false);',
             'fsBtn.addEventListener("click",function(){try{if(!document.fullscreenElement){var fr=document.documentElement.requestFullscreen();if(fr&&fr.catch){fr.catch(function(){});}}else{document.exitFullscreen();}}catch(err){}});',
             'v.addEventListener("click",function(){togglePlay();},false);',
-            'document.addEventListener("keydown",function(e){var tag=e.target&&e.target.tagName;if(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT"){return;}var k=e.key;if(k===" "||k==="Spacebar"||k==="Space"){e.preventDefault();togglePlay();}else if(k==="ArrowLeft"){e.preventDefault();seekBy(-5);}else if(k==="ArrowRight"){e.preventDefault();seekBy(5);}else if(k==="ArrowUp"){e.preventDefault();v.muted=false;v.volume=Math.min(1,v.volume+0.05);syncVolume();}else if(k==="ArrowDown"){e.preventDefault();v.muted=false;v.volume=Math.max(0,v.volume-0.05);syncVolume();}else if(k==="f"||k==="F"){fsBtn.click();}else if(k==="m"||k==="M"){v.muted=!v.muted;syncVolume();}},false);',
+            'document.addEventListener("keydown",function(e){var tag=e.target&&e.target.tagName;if(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT"){return;}var k=e.key;if(k===" "||k==="Spacebar"||k==="Space"){e.preventDefault();togglePlay();}else if(k==="ArrowLeft"){e.preventDefault();seekBy(-5);}else if(k==="ArrowRight"){e.preventDefault();seekBy(5);}else if(k==="ArrowUp"){e.preventDefault();v.muted=false;nudgeVolume(5);}else if(k==="ArrowDown"){e.preventDefault();v.muted=false;nudgeVolume(-5);}else if(k==="f"||k==="F"){fsBtn.click();}else if(k==="m"||k==="M"){v.muted=!v.muted;syncVolume();}},false);',
             'playBtn.textContent=v.paused?"▶":"⏸";',
             'syncVolume();syncProgress();',
             'var u=v.getAttribute("data-src")||v.currentSrc||v.src||"";',
