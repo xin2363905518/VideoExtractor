@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         视频提取器
 // @namespace   https://github.com/example/video-extractor
-// @version      1.4.0
-// @description  提取页面中的视频到独立播放器中播放，支持直链/HLS/DASH 与 blob 直播流浮层（自制控制栏、暂停键两侧的快退/快进下拉菜单、音量增强 100%~300%、网页全屏、拖拽、缩放、快捷键），支持 open Shadow DOM
+// @version      1.4.1
+// @description  提取页面中的视频到独立播放器中播放，支持直链/HLS/DASH 与 blob 直播流浮层（自制控制栏、暂停键两侧的快退/快进下拉菜单、音量增强 100%~300%、网页全屏含 iframe 撑满整页、拖拽、缩放、快捷键），支持 open Shadow DOM
 // @author       Reasonix
 // @match        *://*/*
 // @grant        GM_registerMenuCommand
@@ -189,6 +189,80 @@
                 }
             }, 300);
         }, duration || 3000);
+    }
+
+    // ========== 跨 frame 的网页全屏 ==========
+    // 视频在 iframe 里时，100vw/100vh 只能撑满 iframe。这里把祖先 iframe 本身撑满上级视口：
+    // 同源直接改样式；跨域则 postMessage 请父页面帮忙（父页面同样注入本脚本）。
+    const FRAME_FULLSCREEN_MSG = 'videoExtractor:frame-fullscreen';
+    const FRAME_STYLE_ATTR = 'data-ve-frame-original-style';
+    let frameMessageBound = false;
+
+    function applyFrameFullscreen(fe, full) {
+        if (!fe) return;
+        if (full) {
+            // 原始样式存在 iframe 自己身上：父子两个脚本实例都改同一元素时也不会互相覆盖
+            if (!fe.hasAttribute(FRAME_STYLE_ATTR)) {
+                fe.setAttribute(FRAME_STYLE_ATTR, fe.getAttribute('style') || '');
+            }
+            fe.style.position = 'fixed';
+            fe.style.top = '0';
+            fe.style.left = '0';
+            fe.style.width = '100vw';
+            fe.style.height = '100vh';
+            fe.style.margin = '0';
+            fe.style.border = '0';
+            fe.style.zIndex = '2147483647';
+            fe.style.background = '#000';
+            return;
+        }
+        if (!fe.hasAttribute(FRAME_STYLE_ATTR)) return;
+        const original = fe.getAttribute(FRAME_STYLE_ATTR);
+        if (original) fe.setAttribute('style', original);
+        else fe.removeAttribute('style');
+        fe.removeAttribute(FRAME_STYLE_ATTR);
+    }
+
+    /** 撑大本窗口的同源祖先 iframe；跨域祖先则逐级请父页面代做 */
+    function requestAncestorFullscreen(full) {
+        try {
+            let win = window;
+            while (win !== win.top) {
+                const fe = win.frameElement;
+                if (!fe) break;
+                applyFrameFullscreen(fe, full);
+                win = win.parent;
+            }
+        } catch (e) {
+            // 遇到跨域祖先就停，改由消息代劳
+        }
+        if (window !== window.top) {
+            try {
+                window.parent.postMessage({ __veFrame: FRAME_FULLSCREEN_MSG, action: full ? 'expand' : 'restore' }, '*');
+            } catch (e) { /* 忽略 */ }
+        }
+    }
+
+    /** 父页面收到子 frame 的请求：把对应 iframe 撑大/还原，并继续向上接力 */
+    function onFrameFullscreenMessage(event) {
+        const data = event && event.data;
+        if (!data || typeof data !== 'object' || data.__veFrame !== FRAME_FULLSCREEN_MSG) return;
+        const sender = event.source;
+        if (!sender) return;
+        let child = null;
+        try {
+            const frames = document.querySelectorAll('iframe, frame');
+            for (let i = 0; i < frames.length; i++) {
+                if (frames[i].contentWindow === sender) {
+                    child = frames[i];
+                    break;
+                }
+            }
+        } catch (e) { /* 忽略 */ }
+        if (!child) return;
+        const full = data.action === 'expand';
+        applyFrameFullscreen(child, full);
+        if (window !== window.top) requestAncestorFullscreen(full);
     }
 
     function getVideoSources(video) {
@@ -1305,6 +1379,8 @@
                 clearTransform();
                 videoHolder.style.cursor = 'grab';
                 syncVolumeUI();
+                // 视频在 iframe 里时，把 iframe 本身也撑满上级页面
+                requestAncestorFullscreen(true);
             } catch (e) {
                 console.error('进入网页全屏失败：', e);
                 showToast('进入网页全屏失败，请查看控制台');
@@ -1338,6 +1414,8 @@
                 clearTransform();
                 videoHolder.style.cursor = '';
                 isDragging = false;
+                // 还原被撑大的 iframe
+                requestAncestorFullscreen(false);
             } catch (e) {
                 console.error('退出网页全屏失败：', e);
             }
@@ -1667,6 +1745,11 @@
     // ========== 初始化 ==========
     function init() {
         startObserver();
+        // 父页面需要随时响应子 frame 的「撑大 iframe」请求，即使本页 UI 没开启
+        if (!frameMessageBound) {
+            frameMessageBound = true;
+            window.addEventListener('message', onFrameFullscreenMessage);
+        }
         // 每次页面加载时，按当前 localStorage 状态同步菜单文字
         updateMenuCommand();
         if (isEnabled()) {
