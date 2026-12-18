@@ -1,8 +1,8 @@
 // ==UserScript==
 // @name         视频提取器
 // @namespace   https://github.com/example/video-extractor
-// @version      1.4.1
-// @description  提取页面中的视频到独立播放器中播放，支持直链/HLS/DASH 与 blob 直播流浮层（自制控制栏、暂停键两侧的快退/快进下拉菜单、音量增强 100%~300%、网页全屏含 iframe 撑满整页、拖拽、缩放、快捷键），支持 open Shadow DOM
+// @version      1.6.2
+// @description  提取页面中的视频到独立播放器中播放，支持直链/HLS/DASH 与 blob 直播流浮层、MediaStream（LIVE+/WebRTC）直播流、快退/快进按钮及下拉菜单、音量增强 100%~300%、网页全屏含 iframe 撑满整页、新标签页播放器滚轮缩放/拖拽平移、快捷键，支持 open Shadow DOM
 // @author       Reasonix
 // @match        *://*/*
 // @grant        GM_registerMenuCommand
@@ -24,22 +24,37 @@
 
     let menuCommandId = null;
 
-    function updateMenuCommand() {
-        // 先注销旧菜单项（如果支持）
+    function isTopWindow() {
+        try { return window.top === window; } catch (e) { return false; }
+    }
+
+    function unregisterMenuCommand() {
         try {
             if (menuCommandId !== null && typeof GM_unregisterMenuCommand === 'function') {
                 GM_unregisterMenuCommand(menuCommandId);
-                menuCommandId = null;
             }
         } catch (e) {
             console.error('注销菜单失败：', e);
         }
-        // 按当前状态显示对应菜单文字
+        menuCommandId = null;
+    }
+
+    function updateMenuCommand() {
+        // 只在顶层窗口注册：本脚本会被注入到页面里的每个 iframe（@match 没加 @noframes），
+        // 每个 frame 各注册一条会让 Tampermonkey 菜单出现多条「当前状态」；
+        // 而且子 frame 的 localStorage 与顶层不同源时，两条还会显示相反的状态。
+        if (!isTopWindow()) {
+            unregisterMenuCommand();
+            return;
+        }
+        // 先注销旧菜单项，再按当前状态重新注册，保证始终只有一条
+        unregisterMenuCommand();
         const label = isEnabled() ? '当前状态：开，点击关闭' : '当前状态：关，点击开启';
         try {
             menuCommandId = GM_registerMenuCommand(label, toggleEnabled);
         } catch (e) {
             console.error('菜单注册失败：', e);
+            menuCommandId = null;
         }
     }
 
@@ -56,8 +71,7 @@
         showToast('视频提取器：已' + (next ? '开启' : '关闭'));
     }
 
-    // 首次注册菜单
-    updateMenuCommand();
+    // 菜单统一在 init() 里注册一次（避免脚本执行时先注册、init 时又注销重注册）
 
     // ========== 全局 CSS ==========
     const CSS = `
@@ -123,10 +137,15 @@
 /* ===== 控制栏内的快退 / 快进（暂停键左右） ===== */
 .ve-custom-controls .ve-seek-wrap { position: relative; flex: none; margin-right: 2px; }
 .ve-custom-controls .ve-seek-forward { margin-right: 10px; }
-.ve-custom-controls .ve-seek-btn { width: 32px; height: 32px; margin: 0; padding: 0; border: none; border-radius: 4px; background: none; color: #fff; cursor: pointer; display: flex; align-items: center; justify-content: center; flex: none; }
+.ve-custom-controls .ve-seek-btn { position: relative; width: 32px; height: 32px; margin: 0; padding: 0; border: none; border-radius: 4px; background: none; color: #fff; cursor: pointer; display: flex; align-items: center; justify-content: center; flex: none; }
 .ve-custom-controls .ve-seek-btn:hover { background: rgba(255,255,255,0.18); }
 .ve-custom-controls .ve-seek-btn svg { width: 18px; height: 18px; display: block; }
-.ve-custom-controls .ve-play-btn { margin-right: 2px; }
+.ve-seek-badge { position: absolute; right: -3px; bottom: -3px; padding: 0 2px; min-width: 10px; box-sizing: border-box; border-radius: 5px; background: rgba(0,0,0,0.88); color: #fff; font-size: 9px; line-height: 11px; font-weight: 600; text-align: center; pointer-events: none; }
+.ve-seek-wrap.disabled .ve-seek-btn { opacity: 0.35; cursor: default; }
+.ve-seek-wrap.disabled .ve-seek-btn:hover { background: none; }
+.ve-seek-wrap.disabled .ve-seek-badge { display: none; }
+.ve-custom-controls .ve-play-btn { position: relative; width: 32px; height: 32px; margin: 0 2px; padding: 0; border-radius: 4px; display: flex; align-items: center; justify-content: center; line-height: 1; flex: none; }
+.ve-custom-controls .ve-play-btn svg { width: 18px; height: 18px; display: block; }
 .ve-seek-menu { position: absolute; bottom: calc(100% + 8px); left: 50%; transform: translateX(-50%); display: none; flex-direction: column; min-width: 70px; padding: 4px; border-radius: 8px; background: rgba(0,0,0,0.88); border: 1px solid rgba(255,255,255,0.18); box-shadow: 0 6px 18px rgba(0,0,0,0.5); z-index: 2147483647; }
 .ve-seek-wrap.open .ve-seek-menu { display: flex; }
 .ve-seek-menu button { background: none; border: none; color: #fff; font-size: 13px; font-family: inherit; padding: 7px 10px; margin: 0; border-radius: 5px; cursor: pointer; white-space: nowrap; text-align: center; line-height: 1.2; }
@@ -267,15 +286,17 @@
 
     function getVideoSources(video) {
         const sources = [];
+        const add = (url, type) => {
+            if (!url || (!url.startsWith('http') && !url.startsWith('blob:'))) return;
+            if (sources.some(s => s.url === url)) return;
+            sources.push({ url: url, type: type || guessMimeByUrl(url) });
+        };
         try {
-            if (video.src && (video.src.startsWith('http') || video.src.startsWith('blob:'))) {
-                sources.push({ url: video.src, type: video.getAttribute('type') || guessMimeByUrl(video.src) });
-            }
+            if (video.src) add(video.src, video.getAttribute('type'));
+            // 有些播放器只更新 currentSrc，不保留 src 属性
+            if (video.currentSrc) add(video.currentSrc, video.getAttribute('type'));
             video.querySelectorAll('source').forEach(src => {
-                const url = src.src;
-                if (url && (url.startsWith('http') || url.startsWith('blob:'))) {
-                    sources.push({ url: url, type: src.type || guessMimeByUrl(url) });
-                }
+                add(src.src, src.type);
             });
         } catch (e) {
             console.error('获取视频源失败：', e);
@@ -322,6 +343,10 @@
     const SEEK_ICON_REWIND = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="11,4 2,12 11,20"/><polygon points="22,4 13,12 22,20"/></svg>';
     const SEEK_ICON_FORWARD = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="13,4 22,12 13,20"/><polygon points="2,4 11,12 2,20"/></svg>';
 
+    // 播放 / 暂停图标：与快进/快退相同的 24×24 画布，图形垂直范围统一为 4~20，保证三者中心对齐
+    const PLAY_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="7,4 20,12 7,20"/></svg>';
+    const PAUSE_ICON = '<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
+
     // ========== 快退 / 快进下拉菜单（插入控制栏，分列暂停键两侧） ==========
     const SEEK_STEPS = [5, 30, 60];
 
@@ -333,6 +358,8 @@
      */
     function createSeekButtons(onSeek) {
         const groups = [];
+        let step = SEEK_STEPS[0];      // 两个按钮共享的「上一次秒数」，默认 5
+        let enabled = true;
 
         function closeAll() {
             groups.forEach((g) => g.close());
@@ -342,6 +369,34 @@
             if (target && groups.some((g) => g.el.contains(target))) return;
             closeAll();
         }
+        function syncLabels() {
+            groups.forEach((g) => {
+                const label = (g.dir < 0 ? '快退 ' : '快进 ') + step + ' 秒（点击执行，悬停选择秒数）';
+                g.btn.title = label;
+                g.btn.setAttribute('aria-label', label);
+                if (g.badge) g.badge.textContent = String(step);
+            });
+        }
+        function setStep(sec) {
+            if (SEEK_STEPS.indexOf(sec) < 0) return;
+            step = sec;
+            syncLabels();
+        }
+        function setEnabled(value) {
+            enabled = !!value;
+            groups.forEach((g) => {
+                g.el.classList.toggle('disabled', !enabled);
+                g.btn.disabled = !enabled;
+                if (!enabled) g.close();
+            });
+        }
+        function runSeek(dir, sec) {
+            try {
+                onSeek(dir * sec, sec);
+            } catch (err) {
+                console.error('快进/快退失败：', err);
+            }
+        }
 
         function build(dir) {
             const wrap = document.createElement('div');
@@ -350,8 +405,7 @@
             const btn = document.createElement('button');
             btn.type = 'button';
             btn.className = 've-seek-btn';
-            btn.innerHTML = dir < 0 ? SEEK_ICON_REWIND : SEEK_ICON_FORWARD;
-            btn.title = (dir < 0 ? '快退' : '快进') + '：点击或悬停选择秒数';
+            btn.innerHTML = (dir < 0 ? SEEK_ICON_REWIND : SEEK_ICON_FORWARD) + '<span class="ve-seek-badge"></span>';
             btn.setAttribute('aria-haspopup', 'true');
             btn.setAttribute('aria-expanded', 'false');
 
@@ -360,13 +414,13 @@
             menu.setAttribute('role', 'menu');
 
             let closeTimer = 0;
-            let pinned = false;
 
             function setOpen(open) {
                 wrap.classList.toggle('open', open);
                 btn.setAttribute('aria-expanded', open ? 'true' : 'false');
             }
             function open() {
+                if (!enabled) return;
                 clearTimeout(closeTimer);
                 closeTimer = 0;
                 // 展开时顺手收起另一个按钮的菜单，避免两个菜单同时展开
@@ -376,7 +430,6 @@
             function close() {
                 clearTimeout(closeTimer);
                 closeTimer = 0;
-                pinned = false;
                 setOpen(false);
             }
             // 指针从按钮移到菜单之间会经过几像素的空隙，留一点宽限时间；
@@ -385,7 +438,6 @@
                 clearTimeout(closeTimer);
                 closeTimer = setTimeout(() => {
                     closeTimer = 0;
-                    pinned = false;
                     setOpen(false);
                 }, delay == null ? 220 : delay);
             }
@@ -399,13 +451,9 @@
                 item.addEventListener('click', (e) => {
                     e.preventDefault();
                     e.stopPropagation();
-                    // 点击秒数后保持展开，方便连续调整；指针移开或点击别处才收起
-                    pinned = true;
-                    try {
-                        onSeek(dir * sec, sec);
-                    } catch (err) {
-                        console.error('快进/快退失败：', err);
-                    }
+                    // 记住这次选择的秒数（两个按钮共享），菜单保持展开直到指针移开
+                    setStep(sec);
+                    runSeek(dir, sec);
                 });
                 menu.appendChild(item);
             });
@@ -415,28 +463,29 @@
             btn.addEventListener('click', (e) => {
                 e.preventDefault();
                 e.stopPropagation();
-                // 悬停已经展开时，点击视为「固定」；再点一次收起
-                if (pinned && wrap.classList.contains('open')) close();
-                else {
-                    pinned = true;
-                    open();
-                }
+                // 直接点击 = 执行上一次的秒数（默认 5 秒）；菜单只由悬停展开
+                if (!enabled) return;
+                runSeek(dir, step);
             });
 
             wrap.appendChild(btn);
             wrap.appendChild(menu);
-            groups.push({ el: wrap, close: close });
+            groups.push({ el: wrap, btn: btn, badge: btn.querySelector('.ve-seek-badge'), dir: dir, close: close });
             return wrap;
         }
 
         const rewindEl = build(-1);
         const forwardEl = build(1);
+        syncLabels();
 
         return {
             rewindEl: rewindEl,
             forwardEl: forwardEl,
             closeAll: closeAll,
             onOutsidePointerDown: onOutsidePointerDown,
+            setStep: setStep,
+            getStep: function () { return step; },
+            setEnabled: setEnabled,
             destroy: function () {
                 closeAll();
                 rewindEl.remove();
@@ -528,6 +577,14 @@
         // ---------- 音频图 ----------
         function canBoost() {
             if (!video || video.mediaKeys) return false;   // DRM
+            try {
+                // LIVE+ / WebRTC 的 MediaStream（以及 MSE 的 srcObject）不经过跨域请求，没有污染问题
+                if (video.srcObject && (
+                    (typeof MediaStream !== 'undefined' && video.srcObject instanceof MediaStream) ||
+                    (typeof MediaSource !== 'undefined' && video.srcObject instanceof MediaSource))) {
+                    return true;
+                }
+            } catch (e) { /* 忽略 */ }
             var src = video.currentSrc || video.src || '';
             if (!src) return false;
             if (/^(blob|data|mediastream):/i.test(src)) return true;
@@ -941,6 +998,32 @@
     // ========== 视频提取 ==========
     /** @returns {boolean} 是否成功发起提取 */
     function extractVideo(video) {
+        // LIVE+ / WebRTC 等场景：流挂在 video.srcObject 上（MediaStream / MediaSource），没有 URL。
+        // 这类流没法传给新标签页，直接走同页浮层播放器（它搬的是原 <video> 元素，srcObject 不会丢）。
+        const srcObject = video.srcObject;
+        if (srcObject) {
+            let isStream = false;
+            let isMediaSource = false;
+            try {
+                isStream = typeof MediaStream !== 'undefined' && srcObject instanceof MediaStream;
+                isMediaSource = typeof MediaSource !== 'undefined' && srcObject instanceof MediaSource;
+            } catch (e) { /* 忽略跨 realm 判断异常 */ }
+            if (isStream) {
+                let hasLiveVideo = false;
+                try {
+                    const tracks = typeof srcObject.getVideoTracks === 'function' ? srcObject.getVideoTracks() : [];
+                    hasLiveVideo = tracks.some(t => t.readyState === 'live');
+                } catch (e) { /* 忽略 */ }
+                if (!hasLiveVideo || srcObject.active === false) {
+                    showToast('视频源尚未就绪，请稍后重试');
+                    return false;
+                }
+                return extractBlobVideo(video);
+            }
+            if (isMediaSource) {
+                return extractBlobVideo(video);
+            }
+        }
         const sources = getVideoSources(video);
         if (sources.length === 0) {
             showToast('视频源尚未就绪，请稍后重试');
@@ -1111,6 +1194,12 @@
             showSeekTip((delta < 0 ? '快退 ' : '快进 ') + sec + ' 秒' +
                 (isFinite(after) ? ' · ' + formatTime(after) : ''));
         });
+        // 直播流（MediaStream / HLS 直播）duration 为 Infinity，不能跳转 → 禁用快退/快进按钮
+        function updateSeekEnabled() {
+            const d = actualVideo.duration;
+            seekButtons.setEnabled(isFinite(d) && d > 0);
+        }
+        updateSeekEnabled();
 
         // 自定义控制栏（普通模式与网页全屏都使用它，原生控件关闭）
         const customControls = document.createElement('div');
@@ -1118,7 +1207,7 @@
 
         const playPauseBtn = document.createElement('button');
         playPauseBtn.className = 've-play-btn';
-        playPauseBtn.innerHTML = actualVideo.paused ? '▶' : '⏸';
+        playPauseBtn.innerHTML = actualVideo.paused ? PLAY_ICON : PAUSE_ICON;
         playPauseBtn.title = '播放/暂停';
         playPauseBtn.addEventListener('click', togglePlay);
 
@@ -1197,11 +1286,14 @@
             durationSpan.textContent = formatTime(actualVideo.duration);
             progressSlider.value = 0;
         }
-        function onPlay() { playPauseBtn.innerHTML = '⏸'; }
-        function onPause() { playPauseBtn.innerHTML = '▶'; }
+        function onPlay() { playPauseBtn.innerHTML = PAUSE_ICON; }
+        function onPause() { playPauseBtn.innerHTML = PLAY_ICON; }
 
         actualVideo.addEventListener('timeupdate', onTimeUpdate);
         actualVideo.addEventListener('loadedmetadata', onLoadedMetadata);
+        actualVideo.addEventListener('loadedmetadata', updateSeekEnabled);
+        actualVideo.addEventListener('durationchange', updateSeekEnabled);
+        actualVideo.addEventListener('emptied', updateSeekEnabled);
         actualVideo.addEventListener('play', onPlay);
         actualVideo.addEventListener('pause', onPause);
         actualVideo.addEventListener('volumechange', updateVolumeIcon);
@@ -1509,19 +1601,25 @@
             '<title>', title, ' — 视频提取器</title>',
             '<style>',
             'html,body{margin:0;height:100%;background:#000;overflow:hidden}',
-            '#wrap{display:flex;align-items:center;justify-content:center;height:calc(100% - 56px)}',
-            'video{max-width:100%;max-height:100%;outline:none;background:#000}',
+            '#wrap{display:flex;align-items:center;justify-content:center;height:calc(100% - 56px);overflow:hidden;cursor:grab;user-select:none;-webkit-user-select:none}',
+            '#wrap.dragging{cursor:grabbing}',
+            'video{max-width:100%;max-height:100%;outline:none;background:#000;transform-origin:center center;will-change:transform}',
             '#tip{position:fixed;left:50%;bottom:70px;transform:translateX(-50%);color:rgba(255,255,255,.65);font:13px/1.6 system-ui,-apple-system,"Segoe UI",sans-serif;text-align:center;display:none}',
             /* 底部控制栏：快退 | 暂停 | 快进 | 时间/进度 | 音量 | 全屏 */
             '#controls{position:fixed;left:0;right:0;bottom:0;height:56px;box-sizing:border-box;display:flex;align-items:center;padding:0 14px;background:linear-gradient(to top,rgba(0,0,0,.92),rgba(0,0,0,.45));z-index:2147483647;font:13px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;user-select:none}',
             '#controls .ve-time{flex:none;margin:0 6px;font-variant-numeric:tabular-nums;white-space:nowrap}',
-            '#playBtn{flex:none;width:34px;height:34px;margin:0 2px;padding:0;border:none;border-radius:4px;background:none;color:#fff;font-size:16px;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}',
+            '#playBtn{flex:none;width:32px;height:32px;margin:0 2px;padding:0;border:none;border-radius:4px;background:none;color:#fff;line-height:1;cursor:pointer;display:flex;align-items:center;justify-content:center}',
             '#playBtn:hover{background:rgba(255,255,255,.18)}',
+            '#playBtn svg{width:18px;height:18px;display:block}',
             '.ve-seek-wrap{position:relative;flex:none;margin-right:2px}',
             '.ve-seek-wrap.ve-seek-forward{margin-right:10px}',
-            '.ve-seek-btn{width:32px;height:32px;margin:0;padding:0;border:none;border-radius:4px;background:none;color:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;flex:none}',
+            '.ve-seek-btn{position:relative;width:32px;height:32px;margin:0;padding:0;border:none;border-radius:4px;background:none;color:#fff;cursor:pointer;display:flex;align-items:center;justify-content:center;flex:none}',
             '.ve-seek-btn:hover{background:rgba(255,255,255,.18)}',
             '.ve-seek-btn svg{width:18px;height:18px;display:block}',
+            '.ve-seek-badge{position:absolute;right:-3px;bottom:-3px;padding:0 2px;min-width:10px;box-sizing:border-box;border-radius:5px;background:rgba(0,0,0,.88);color:#fff;font-size:9px;line-height:11px;font-weight:600;text-align:center;pointer-events:none}',
+            '.ve-seek-wrap.disabled .ve-seek-btn{opacity:.35;cursor:default}',
+            '.ve-seek-wrap.disabled .ve-seek-btn:hover{background:none}',
+            '.ve-seek-wrap.disabled .ve-seek-badge{display:none}',
             '.ve-seek-menu{position:absolute;bottom:calc(100% + 8px);left:50%;transform:translateX(-50%);display:none;flex-direction:column;min-width:70px;padding:4px;border-radius:8px;background:rgba(0,0,0,.9);border:1px solid rgba(255,255,255,.18);box-shadow:0 6px 18px rgba(0,0,0,.5)}',
             '.ve-seek-wrap.open .ve-seek-menu{display:flex}',
             '.ve-seek-menu button{background:none;border:none;color:#fff;font:13px/1.2 system-ui,-apple-system,"Segoe UI",sans-serif;padding:7px 10px;border-radius:5px;cursor:pointer;white-space:nowrap;text-align:center}',
@@ -1532,6 +1630,10 @@
             '#volIcon{flex:none;width:22px;text-align:center;cursor:pointer;font-size:15px}',
             '#fsBtn{flex:none;width:32px;height:32px;margin-left:6px;padding:0;border:none;border-radius:4px;background:none;color:#fff;font-size:17px;cursor:pointer}',
             '#fsBtn:hover{background:rgba(255,255,255,.18)}',
+            '#resetBtn{flex:none;width:32px;height:32px;margin-left:6px;padding:0;border:none;border-radius:4px;background:none;color:#fff;font-size:16px;cursor:pointer}',
+            '#resetBtn:hover{background:rgba(255,255,255,.18)}',
+            '#resetBtn:disabled{opacity:.35;cursor:default}',
+            '#resetBtn:disabled:hover{background:none}',
             VOLUME_CSS,
             '#seekTip{position:fixed;left:50%;top:50%;transform:translate(-50%,-50%);padding:10px 18px;border-radius:8px;background:rgba(0,0,0,.7);color:#fff;font:15px/1.4 system-ui,-apple-system,"Segoe UI",sans-serif;opacity:0;transition:opacity .2s;pointer-events:none;z-index:2147483647}',
             '#seekTip.show{opacity:1}',
@@ -1540,16 +1642,16 @@
             '<div id="tip"></div>',
             '<div id="controls">',
             '  <div class="ve-seek-wrap ve-seek-rewind">',
-            '    <button type="button" class="ve-seek-btn" title="快退：点击或悬停选择秒数" aria-haspopup="true" aria-expanded="false">', SEEK_ICON_REWIND, '</button>',
+            '    <button type="button" class="ve-seek-btn" title="快退 5 秒（点击执行，悬停选择秒数）" aria-label="快退 5 秒（点击执行，悬停选择秒数）" aria-haspopup="true" aria-expanded="false">', SEEK_ICON_REWIND, '<span class="ve-seek-badge">5</span></button>',
             '    <div class="ve-seek-menu" role="menu">',
             '      <button type="button" role="menuitem" data-sec="5">5 秒</button>',
             '      <button type="button" role="menuitem" data-sec="30">30 秒</button>',
             '      <button type="button" role="menuitem" data-sec="60">60 秒</button>',
             '    </div>',
             '  </div>',
-            '  <button type="button" id="playBtn" title="播放/暂停">▶</button>',
+            '  <button type="button" id="playBtn" title="播放/暂停">', PLAY_ICON, '</button>',
             '  <div class="ve-seek-wrap ve-seek-forward">',
-            '    <button type="button" class="ve-seek-btn" title="快进：点击或悬停选择秒数" aria-haspopup="true" aria-expanded="false">', SEEK_ICON_FORWARD, '</button>',
+            '    <button type="button" class="ve-seek-btn" title="快进 5 秒（点击执行，悬停选择秒数）" aria-label="快进 5 秒（点击执行，悬停选择秒数）" aria-haspopup="true" aria-expanded="false">', SEEK_ICON_FORWARD, '<span class="ve-seek-badge">5</span></button>',
             '    <div class="ve-seek-menu" role="menu">',
             '      <button type="button" role="menuitem" data-sec="5">5 秒</button>',
             '      <button type="button" role="menuitem" data-sec="30">30 秒</button>',
@@ -1561,6 +1663,7 @@
             '  <span class="ve-time" id="durTime">0:00</span>',
             '  <span id="volIcon" title="静音/取消静音">🔊</span>',
             '  <div id="volWrap"></div>',
+            '  <button type="button" id="resetBtn" title="重置缩放与位置" disabled>⟲</button>',
             '  <button type="button" id="fsBtn" title="全屏">⛶</button>',
             '</div>',
             '<div id="seekTip"></div>',
@@ -1579,32 +1682,52 @@
             'function showSeekTip(m){if(!seekTip){return;}seekTip.textContent=m;seekTip.className="show";clearTimeout(seekTipTimer);seekTipTimer=setTimeout(function(){seekTip.className="";},900);}',
             'function seekBy(delta){var d=v.duration,t=v.currentTime+delta;if(isFinite(d)&&d>0){t=Math.min(d,t);}t=Math.max(0,t);var ok=true;try{v.currentTime=t;}catch(err){ok=false;}showSeekTip((delta<0?"快退 ":"快进 ")+Math.abs(delta)+" 秒"+(isFinite(t)&&ok?" · "+fmt(t):""));}',
             'var bar=document.getElementById("controls");',
+            'var lastSeekSec=5;',
+            'var seekWraps=bar?bar.querySelectorAll(".ve-seek-wrap"):[];',
+            'var seekCloseAll=function(){};',
+            'function syncSeekUI(){',
+            '  if(!bar){return;}',
+            '  var dis=!(isFinite(v.duration)&&v.duration>0);',
+            '  Array.prototype.forEach.call(seekWraps,function(w){w.classList.toggle("disabled",dis);var b=w.querySelector(".ve-seek-btn");if(b){b.disabled=dis;}});',
+            '  if(dis){seekCloseAll();}',
+            '  Array.prototype.forEach.call(bar.querySelectorAll(".ve-seek-btn"),function(b){',
+            '    var isRewind=!!b.closest(".ve-seek-rewind");',
+            '    var title=(isRewind?"快退 ":"快进 ")+lastSeekSec+" 秒（点击执行，悬停选择秒数）";',
+            '    b.title=title;b.setAttribute("aria-label",title);',
+            '    var bd=b.querySelector(".ve-seek-badge");if(bd){bd.textContent=String(lastSeekSec);}',
+            '  });',
+            '}',
             'if(bar){',
             '  var wraps=bar.querySelectorAll(".ve-seek-wrap"),closeFns=[];',
             '  function closeAll(except){for(var i=0;i<closeFns.length;i++){if(closeFns[i]!==except){closeFns[i]();}}}',
+            '  seekCloseAll=closeAll;',
             '  Array.prototype.forEach.call(wraps,function(w,idx){',
-            '    var dir=idx===0?-1:1,btn=w.querySelector(".ve-seek-btn"),timer=0,pinned=false;',
-            '    function open(){clearTimeout(timer);timer=0;closeAll(close);w.classList.add("open");btn.setAttribute("aria-expanded","true");}',
-            '    function close(){clearTimeout(timer);timer=0;pinned=false;w.classList.remove("open");btn.setAttribute("aria-expanded","false");}',
-            '    function schedule(){clearTimeout(timer);timer=setTimeout(function(){timer=0;pinned=false;w.classList.remove("open");btn.setAttribute("aria-expanded","false");},220);}',
+            '    var dir=idx===0?-1:1,btn=w.querySelector(".ve-seek-btn"),timer=0;',
+            '    function open(){if(w.classList.contains("disabled")){return;}clearTimeout(timer);timer=0;closeAll(close);w.classList.add("open");btn.setAttribute("aria-expanded","true");}',
+            '    function close(){clearTimeout(timer);timer=0;w.classList.remove("open");btn.setAttribute("aria-expanded","false");}',
+            '    function schedule(){clearTimeout(timer);timer=setTimeout(function(){timer=0;w.classList.remove("open");btn.setAttribute("aria-expanded","false");},220);}',
             '    closeFns.push(close);',
             '    w.addEventListener("mouseenter",open);',
             '    w.addEventListener("mouseleave",schedule);',
-            '    btn.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();if(pinned&&w.classList.contains("open")){close();}else{pinned=true;open();}});',
-            '    Array.prototype.forEach.call(w.querySelectorAll(".ve-seek-menu button"),function(it){it.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();pinned=true;var sec=parseInt(it.getAttribute("data-sec"),10);if(!isFinite(sec)){return;}seekBy(dir*sec);});});',
+            '    btn.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();if(w.classList.contains("disabled")){return;}seekBy(dir*lastSeekSec);});',
+            '    Array.prototype.forEach.call(w.querySelectorAll(".ve-seek-menu button"),function(it){it.addEventListener("click",function(e){e.preventDefault();e.stopPropagation();var sec=parseInt(it.getAttribute("data-sec"),10);if(!isFinite(sec)){return;}lastSeekSec=sec;syncSeekUI();seekBy(dir*sec);});});',
             '  });',
             '  document.addEventListener("pointerdown",function(e){if(bar.contains(e.target)){return;}closeAll();},true);',
             '}',
+            'syncSeekUI();',
             /* 播放/暂停、进度、音量、全屏 */
             'var playBtn=document.getElementById("playBtn"),curTimeEl=document.getElementById("curTime"),durTimeEl=document.getElementById("durTime"),progressEl=document.getElementById("progress"),volIcon=document.getElementById("volIcon"),fsBtn=document.getElementById("fsBtn");',
             'function togglePlay(){if(v.paused){var pr=v.play();if(pr&&pr.catch){pr.catch(function(){});}}else{v.pause();}}',
             'playBtn.addEventListener("click",function(e){e.preventDefault();togglePlay();});',
-            'v.addEventListener("play",function(){playBtn.textContent="⏸";},false);',
-            'v.addEventListener("pause",function(){playBtn.textContent="▶";},false);',
+            'v.addEventListener("play",function(){playBtn.innerHTML=', JSON.stringify(PAUSE_ICON), ';},false);',
+            'v.addEventListener("pause",function(){playBtn.innerHTML=', JSON.stringify(PLAY_ICON), ';},false);',
             'function syncProgress(){curTimeEl.textContent=fmt(v.currentTime);durTimeEl.textContent=(isFinite(v.duration)&&v.duration>0)?fmt(v.duration):"--:--";if(isFinite(v.duration)&&v.duration>0){progressEl.value=(v.currentTime/v.duration)*1000;progressEl.disabled=false;}else{progressEl.disabled=true;}}',
             'v.addEventListener("timeupdate",syncProgress,false);',
             'v.addEventListener("loadedmetadata",syncProgress,false);',
             'v.addEventListener("durationchange",syncProgress,false);',
+            'v.addEventListener("durationchange",syncSeekUI,false);',
+            'v.addEventListener("loadedmetadata",syncSeekUI,false);',
+            'v.addEventListener("emptied",syncSeekUI,false);',
             'progressEl.addEventListener("input",function(){if(isFinite(v.duration)&&v.duration>0){try{v.currentTime=(progressEl.value/1000)*v.duration;}catch(err){}}});',
             'function updateVolIcon(){volIcon.textContent=(v.muted||v.volume===0)?"🔇":(v.volume<0.5?"🔉":"🔊");}',
             'var volumeCtl=createVolumeControl({video:v,container:document.getElementById("volWrap"),onToast:function(m){showSeekTip(m);}});',
@@ -1613,9 +1736,19 @@
             'volIcon.addEventListener("click",function(){v.muted=!v.muted;syncVolume();});',
             'v.addEventListener("volumechange",updateVolIcon,false);',
             'fsBtn.addEventListener("click",function(){try{if(!document.fullscreenElement){var fr=document.documentElement.requestFullscreen();if(fr&&fr.catch){fr.catch(function(){});}}else{document.exitFullscreen();}}catch(err){}});',
-            'v.addEventListener("click",function(){togglePlay();},false);',
+            /* 缩放 + 拖拽：滚轮 0.5×~3×，左键拖动平移，⟲ 按钮复位 */
+            'var vScale=1,vTx=0,vTy=0,vDragging=false,vDragMoved=false,vDragStartX=0,vDragStartY=0,vStartTx=0,vStartTy=0,vWrap=document.getElementById("wrap"),resetBtn=document.getElementById("resetBtn");',
+            'function applyView(){v.style.transform=(vScale===1&&vTx===0&&vTy===0)?"":"translate("+vTx+"px,"+vTy+"px) scale("+vScale+")";if(resetBtn){resetBtn.disabled=(vScale===1&&vTx===0&&vTy===0);}}',
+            'function resetView(){vScale=1;vTx=0;vTy=0;applyView();}',
+            'vWrap.addEventListener("wheel",function(e){e.preventDefault();var d=e.deltaY>0?-0.1:0.1;vScale=Math.min(3,Math.max(0.5,Math.round((vScale+d)*100)/100));applyView();},{passive:false});',
+            'vWrap.addEventListener("mousedown",function(e){if(e.button!==0){return;}vDragging=true;vDragMoved=false;vDragStartX=e.clientX;vDragStartY=e.clientY;vStartTx=vTx;vStartTy=vTy;vWrap.classList.add("dragging");e.preventDefault();});',
+            'document.addEventListener("mousemove",function(e){if(!vDragging){return;}var dx=e.clientX-vDragStartX,dy=e.clientY-vDragStartY;if(Math.abs(dx)>3||Math.abs(dy)>3){vDragMoved=true;}vTx=vStartTx+dx;vTy=vStartTy+dy;applyView();});',
+            'document.addEventListener("mouseup",function(){if(!vDragging){return;}vDragging=false;vWrap.classList.remove("dragging");if(vDragMoved){setTimeout(function(){vDragMoved=false;},0);}});',
+            'resetBtn.addEventListener("click",function(e){e.preventDefault();resetView();});',
+            'v.addEventListener("click",function(){if(vDragMoved){vDragMoved=false;return;}togglePlay();},false);',
+            'resetView();',
             'document.addEventListener("keydown",function(e){var tag=e.target&&e.target.tagName;if(tag==="INPUT"||tag==="TEXTAREA"||tag==="SELECT"){return;}var k=e.key;if(k===" "||k==="Spacebar"||k==="Space"){e.preventDefault();togglePlay();}else if(k==="ArrowLeft"){e.preventDefault();seekBy(-5);}else if(k==="ArrowRight"){e.preventDefault();seekBy(5);}else if(k==="ArrowUp"){e.preventDefault();v.muted=false;nudgeVolume(5);}else if(k==="ArrowDown"){e.preventDefault();v.muted=false;nudgeVolume(-5);}else if(k==="f"||k==="F"){fsBtn.click();}else if(k==="m"||k==="M"){v.muted=!v.muted;syncVolume();}},false);',
-            'playBtn.textContent=v.paused?"▶":"⏸";',
+            'playBtn.innerHTML=v.paused?', JSON.stringify(PLAY_ICON), ':', JSON.stringify(PAUSE_ICON), ';',
             'syncVolume();syncProgress();',
             'var u=v.getAttribute("data-src")||v.currentSrc||v.src||"";',
             'var t=(v.getAttribute("data-type")||"").toLowerCase();',
